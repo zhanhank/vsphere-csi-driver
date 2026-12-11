@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
@@ -147,14 +148,29 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 		// data is exhausted, sending each batch (bounded by maxResults) as a
 		// separate server.Send() message.
 		//
-		// QueryFCDAllocatedBlocks signals that a batch is not the last one by
-		// returning nextOffset < volumeCapacityBytes. We loop and re-query from nextOffset until
+		// VSLM returns nextOffset < volumeCapacityBytes when more disk remains.
+		// We loop and re-query from nextOffset until
 		// nextOffset == volumeCapacityBytes (all blocks delivered).
 		currentOffset := uint64(startingOffset)
 		totalBlocks := 0
+		useLegacyQuery := false
+		volumeManager := c.manager.VolumeManager
 		for {
-			allocatedAreas, nextOffset, err := c.manager.VolumeManager.QueryFCDAllocatedBlocks(
-				ctx, volumeID, cnsSnapshotID, currentOffset)
+			var allocatedAreas []cnsvolume.DiskArea
+			var nextOffset uint64
+			var err error
+			if !useLegacyQuery {
+				allocatedAreas, nextOffset, err = volumeManager.QueryFCDAllocatedBlocks(
+					ctx, volumeID, cnsSnapshotID, currentOffset)
+				if status.Code(err) == codes.Unimplemented {
+					log.Debugf("GetMetadataAllocated: switching to QueryChangedDiskAreas at offset %d", currentOffset)
+					useLegacyQuery = true
+				}
+			}
+			if useLegacyQuery {
+				allocatedAreas, nextOffset, err = volumeManager.QueryFCDChangedBlocks(
+					ctx, volumeID, cnsSnapshotID, "*", currentOffset)
+			}
 			if err != nil {
 				return logger.LogNewErrorCodef(log, vslmErrorToCSICode(err),
 					"failed to query allocated blocks: %v", err)

@@ -22,6 +22,7 @@ import (
 	"github.com/vmware/govmomi/vapi/rest"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
+	"github.com/vmware/govmomi/vslm"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/types"
 )
 
@@ -255,6 +256,7 @@ func TestConnectRecreatesStaleDependentClients(t *testing.T) {
 	originalClient := vc.Client
 	staleCnsClient := vc.CnsClient
 	require.NotNil(t, staleCnsClient)
+	vc.allocatedDiskAreasVslmClient = &vslm.Client{}
 
 	// Kill the session server-side, so the next connect() sees it as invalid
 	// and attempts a full re-login -- the same trigger a vCenter service
@@ -284,6 +286,7 @@ func TestConnectRecreatesStaleDependentClients(t *testing.T) {
 	assert.NotSame(t, staleCnsClient, vc.CnsClient,
 		"CnsClient must be rebuilt on the fresh vim25 client, not left bound to the one "+
 			"that existed before the disruption")
+	assert.Nil(t, vc.allocatedDiskAreasVslmClient, "the allocated-area client must be recreated on demand")
 }
 
 // TestDisconnectClearsDependentClients covers the second path to the same
@@ -301,6 +304,7 @@ func TestDisconnectClearsDependentClients(t *testing.T) {
 	require.NoError(t, vc.ConnectPbm(ctx))
 	require.NotNil(t, vc.CnsClient)
 	require.NotNil(t, vc.PbmClient)
+	vc.allocatedDiskAreasVslmClient = &vslm.Client{}
 
 	require.NoError(t, vc.Disconnect(ctx))
 
@@ -309,4 +313,5 @@ func TestDisconnectClearsDependentClients(t *testing.T) {
 	assert.Nil(t, vc.CnsClient, "Disconnect must drop CnsClient too, or a future connect() "+
 		"that takes the initialisation branch would leave it bound to the session just logged out")
 	assert.Nil(t, vc.PbmClient)
+	assert.Nil(t, vc.allocatedDiskAreasVslmClient)
 }

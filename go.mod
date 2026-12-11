@@ -157,3 +157,6 @@ replace (
 	k8s.io/sample-cli-plugin => k8s.io/sample-cli-plugin v0.37.1
 	k8s.io/sample-controller => k8s.io/sample-controller v0.37.1
 )
+
+// Use the published PR revision until https://github.com/vmware/govmomi/pull/4226 is merged.
+replace github.com/vmware/govmomi => github.com/zhanhank/govmomi v0.0.0-20261211014618-3e20b02b3a6b

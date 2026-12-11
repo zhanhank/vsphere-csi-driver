@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -176,7 +175,8 @@ type Manager interface {
 	SyncVolume(ctx context.Context, syncVolumeSpecs []cnstypes.CnsSyncVolumeSpec) (string, error)
 	// ReRegisterVolume re-registers a volume to CNS when CnsNotRegisteredFault is encountered
 	ReRegisterVolume(ctx context.Context, volumeID string) error
-	// QueryFCDAllocatedBlocks returns allocated block ranges using FCD VSLM QueryChangedDiskAreas (changeId "*").
+	// QueryFCDAllocatedBlocks returns allocated block ranges for an FCD snapshot.
+	// A VSLM NotSupported fault is returned as gRPC Unimplemented.
 	QueryFCDAllocatedBlocks(ctx context.Context, volumeID, snapshotID string,
 		startingOffset uint64) ([]DiskArea, uint64, error)
 	// QueryFCDChangedBlocks returns changed block ranges using FCD VSLM QueryChangedDiskAreas with baseChangeID.
@@ -4500,33 +4500,18 @@ type DiskArea struct {
 	Length uint64
 }
 
-func runQueryChangedDiskAreasViaVslm(
-	ctx context.Context,
-	vim25Client *vim25.Client,
-	volumeID, snapshotID vim25types.ID,
-	startingOffset int64,
-	changeID string,
-) (*vim25types.DiskChangeInfo, error) {
-	if vim25Client == nil {
-		return nil, fmt.Errorf("vim25 client is nil")
+// QueryAllocatedDiskAreasHook calls VSLM QueryAllocatedDiskAreas; unit tests may replace it.
+var QueryAllocatedDiskAreasHook = func(ctx context.Context, vcenter *cnsvsphere.VirtualCenter,
+	volumeID, snapshotID vim25types.ID, startingOffset int64) (*vim25types.DiskChangeInfo, error) {
+	if vcenter == nil {
+		return nil, errors.New("VSLM client is not connected")
 	}
-	vslmClient, err := vslmNewClientFunc(ctx, vim25Client)
+	client, err := vcenter.VslmClientForAllocatedDiskAreas(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create VSLM client: %v", err)
+		return nil, fmt.Errorf("failed to set up the VSLM allocated-area client: %w", err)
 	}
-	// The VSLM endpoint (/vslm/sdk) uses fully-qualified VMODL type names in xsi:type
-	// (e.g. "vmodl.fault.InvalidArgument") whereas govmomi's type registry only contains
-	// short names (e.g. "InvalidArgument"). Extend the client's TypeFunc to strip the
-	// "vmodl.fault." prefix before the second lookup so fault details decode correctly.
-	existing := vslmClient.Types
-	vslmClient.Types = func(name string) (reflect.Type, bool) {
-		if t, ok := existing(name); ok {
-			return t, ok
-		}
-		return existing(strings.TrimPrefix(name, "vmodl.fault."))
-	}
-	globalObjectManager := vslm.NewGlobalObjectManager(vslmClient)
-	return globalObjectManager.QueryChangedDiskAreas(ctx, volumeID, snapshotID, startingOffset, changeID)
+	globalObjectManager := vslm.NewGlobalObjectManager(client)
+	return globalObjectManager.QueryAllocatedDiskAreas(ctx, volumeID, snapshotID, startingOffset, nil)
 }
 
 // defaultQueryChangedDiskAreasHook is the production VSLM path; tests may replace QueryChangedDiskAreasHook.
@@ -4537,10 +4522,15 @@ func defaultQueryChangedDiskAreasHook(
 	startingOffset int64,
 	changeID string,
 ) (*vim25types.DiskChangeInfo, error) {
-	if vcenter == nil || vcenter.Client == nil {
-		return nil, fmt.Errorf("vCenter is not connected")
+	if vcenter == nil {
+		return nil, errors.New("VSLM client is not connected")
 	}
-	return runQueryChangedDiskAreasViaVslm(ctx, vcenter.Client.Client, volumeID, snapshotID, startingOffset, changeID)
+	client := vcenter.CurrentVslmClient()
+	if client == nil {
+		return nil, errors.New("VSLM client is not connected")
+	}
+	globalObjectManager := vslm.NewGlobalObjectManager(client)
+	return globalObjectManager.QueryChangedDiskAreas(ctx, volumeID, snapshotID, startingOffset, changeID)
 }
 
 // QueryChangedDiskAreasHook calls VSLM QueryChangedDiskAreas; unit tests may replace it.
@@ -4591,22 +4581,7 @@ func (m *defaultManager) connectVirtualCenter(ctx context.Context) (*cnsvsphere.
 	return m.virtualCenter, nil
 }
 
-func (m *defaultManager) queryFCDBlocks(ctx context.Context, volumeID, snapshotID, changeID string,
-	startingOffset uint64) ([]DiskArea, uint64, error) {
-	vcenter, err := m.connectVirtualCenter(ctx)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to get vCenter from volume manager: %v", err)
-	}
-
-	vslmVolumeID := vim25types.ID{Id: volumeID}
-	vslmSnapshotID := vim25types.ID{Id: snapshotID}
-
-	diskChangeInfo, err := QueryChangedDiskAreasHook(
-		ctx, vcenter, vslmVolumeID, vslmSnapshotID, int64(startingOffset), changeID)
-	if err != nil {
-		return nil, 0, TranslateVslmError(ctx, err)
-	}
-
+func diskAreasFromChangeInfo(diskChangeInfo *vim25types.DiskChangeInfo) ([]DiskArea, uint64) {
 	var diskAreas []DiskArea
 	for _, area := range diskChangeInfo.ChangedArea {
 		diskAreas = append(diskAreas, DiskArea{
@@ -4615,22 +4590,30 @@ func (m *defaultManager) queryFCDBlocks(ctx context.Context, volumeID, snapshotI
 		})
 	}
 	nextOffset := uint64(diskChangeInfo.StartOffset + diskChangeInfo.Length)
-	return diskAreas, nextOffset, nil
+	return diskAreas, nextOffset
 }
 
-// QueryFCDAllocatedBlocks returns allocated block ranges using FCD VSLM QueryChangedDiskAreas with changeId "*".
+// QueryFCDAllocatedBlocks returns allocated block ranges for an FCD snapshot.
 func (m *defaultManager) QueryFCDAllocatedBlocks(ctx context.Context, volumeID, snapshotID string,
 	startingOffset uint64) ([]DiskArea, uint64, error) {
 	log := logger.GetLogger(ctx)
 	log.Debugf("QueryFCDAllocatedBlocks: volume=%s snapshot=%s offset=%d",
 		volumeID, snapshotID, startingOffset)
 
-	const allocatedChangeID = "*"
-	diskAreas, nextOffset, err := m.queryFCDBlocks(ctx, volumeID, snapshotID, allocatedChangeID, startingOffset)
-	if err == nil {
-		log.Debugf("QueryFCDAllocatedBlocks: returned %d allocated areas, next offset %d", len(diskAreas), nextOffset)
+	vcenter, err := m.connectVirtualCenter(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get vCenter from volume manager: %v", err)
 	}
-	return diskAreas, nextOffset, err
+	vslmVolumeID := vim25types.ID{Id: volumeID}
+	vslmSnapshotID := vim25types.ID{Id: snapshotID}
+	offset := int64(startingOffset)
+	diskChangeInfo, err := QueryAllocatedDiskAreasHook(ctx, vcenter, vslmVolumeID, vslmSnapshotID, offset)
+	if err != nil {
+		return nil, 0, TranslateVslmError(ctx, err)
+	}
+	diskAreas, nextOffset := diskAreasFromChangeInfo(diskChangeInfo)
+	log.Debugf("QueryFCDAllocatedBlocks: returned %d allocated areas, next offset %d", len(diskAreas), nextOffset)
+	return diskAreas, nextOffset, nil
 }
 
 // QueryFCDChangedBlocks returns changed block ranges using FCD VSLM QueryChangedDiskAreas with baseChangeID.
@@ -4640,11 +4623,18 @@ func (m *defaultManager) QueryFCDChangedBlocks(ctx context.Context, volumeID, ta
 	log.Debugf("QueryFCDChangedBlocks: volume=%s target=%s offset=%d",
 		volumeID, targetSnapshotID, startingOffset)
 
-	diskAreas, nextOffset, err := m.queryFCDBlocks(ctx, volumeID, targetSnapshotID, baseChangeID, startingOffset)
-	if err == nil {
-		log.Debugf("QueryFCDChangedBlocks: returned %d changed areas, next offset %d", len(diskAreas), nextOffset)
+	vcenter, err := m.connectVirtualCenter(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get vCenter from volume manager: %v", err)
 	}
-	return diskAreas, nextOffset, err
+	diskChangeInfo, err := QueryChangedDiskAreasHook(ctx, vcenter, vim25types.ID{Id: volumeID},
+		vim25types.ID{Id: targetSnapshotID}, int64(startingOffset), baseChangeID)
+	if err != nil {
+		return nil, 0, TranslateVslmError(ctx, err)
+	}
+	diskAreas, nextOffset := diskAreasFromChangeInfo(diskChangeInfo)
+	log.Debugf("QueryFCDChangedBlocks: returned %d changed areas, next offset %d", len(diskAreas), nextOffset)
+	return diskAreas, nextOffset, nil
 }
 
 // TranslateVslmError maps VSLM and VADP error codes to standard CSI gRPC error codes.
@@ -4734,6 +4724,8 @@ func TranslateVslmError(ctx context.Context, err error) error {
 	case vim25types.NotFound:
 		return logger.LogNewErrorCodef(log, codes.NotFound,
 			"FCD not found in VC inventory. The caller should re-check that these objects exist: %v", err)
+	case vim25types.NotSupported, *vim25types.NotSupported:
+		return logger.LogNewErrorCodef(log, codes.Unimplemented, "VSLM operation is not supported: %v", err)
 	}
 
 	return logger.LogNewErrorCodef(log, codes.Internal, "failed with error: %v", err)

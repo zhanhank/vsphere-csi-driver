@@ -136,6 +136,8 @@ type VirtualCenter struct {
 	VsanClient *vsan.Client
 	// VslmClient represents the Vslm client instance.
 	VslmClient *vslm.Client
+	// allocatedDiskAreasVslmClient uses the unsupported API version and is protected by ClientMutex.
+	allocatedDiskAreasVslmClient *vslm.Client
 	// ClientMutex is used for exclusive connection creation. Connect holds it
 	// for every call, so nothing that can take a network round trip should run
 	// under it on the common path: a session verified within
@@ -855,6 +857,8 @@ func (vc *VirtualCenter) connect(ctx context.Context) error {
 // holds. Clients that were never created are left nil: their ConnectXxx helpers
 // build them on demand from the current vc.Client.
 func (vc *VirtualCenter) updateDependentClients(ctx context.Context) error {
+	// Recreate the versioned client lazily so its availability cannot affect other vCenter operations.
+	vc.allocatedDiskAreasVslmClient = nil
 	log := logger.GetLogger(ctx)
 	var err error
 
@@ -1169,6 +1173,7 @@ func (vc *VirtualCenter) Disconnect(ctx context.Context) error {
 	vc.CnsClient = nil
 	vc.VsanClient = nil
 	vc.VslmClient = nil
+	vc.allocatedDiskAreasVslmClient = nil
 	return nil
 }
 
