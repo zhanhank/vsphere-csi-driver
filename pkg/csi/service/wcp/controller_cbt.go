@@ -25,6 +25,7 @@ import (
 	cnstypes "github.com/vmware/govmomi/cns/types"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	v1 "k8s.io/api/core/v1"
 
 	cnsvolume "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/prometheus"
@@ -75,10 +76,6 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 	start := time.Now()
 	volumeType := prometheus.PrometheusBlockVolumeType
 
-	// getMetadataAllocatedInternal performs the full streaming loop: it queries
-	// allocated blocks in batches (each bounded by maxResults) and sends each
-	// batch to the client via server.Send.  The loop continues until
-	// QueryFCDAllocatedBlocks signals completion by returning nextOffset == volumeCapacityBytes.
 	getMetadataAllocatedInternal := func() error {
 		// Validate request
 		if err := validateGetMetadataAllocatedRequest(ctx, req); err != nil {
@@ -106,46 +103,28 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 		log.Infof("GetMetadataAllocated: querying allocated blocks for volume %s, snapshot %s, offset %d, max %d",
 			volumeID, cnsSnapshotID, startingOffset, maxResults)
 
-		// Query volume details to get volume information
-		volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
-		cnsQueryFilter := cnstypes.CnsQueryFilter{
-			VolumeIds: volumeIds,
+		// Resolve the snapshot's source PVC by name and read its bound capacity from the cache.
+		pvcName, pvcNamespace, ok := commonco.ContainerOrchestratorUtility.GetPVCNameFromCSIVolumeID(volumeID)
+		if !ok {
+			return logger.LogNewErrorCodef(log, codes.Internal, "no PVC mapping found for volume %s", volumeID)
 		}
-
-		queryResult, err := c.manager.VolumeManager.QueryVolume(ctx, cnsQueryFilter)
+		pvc, err := commonco.ContainerOrchestratorUtility.GetPvcObjectByName(ctx, pvcName, pvcNamespace)
 		if err != nil {
 			return logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to query volume %s: %v", volumeID, err)
+				"failed to get PVC %s/%s for volume %s: %v", pvcNamespace, pvcName, volumeID, err)
 		}
-
-		if len(queryResult.Volumes) == 0 {
-			return logger.LogNewErrorCodef(log, codes.NotFound,
-				"volume %s not found", volumeID)
-		}
-
-		// Verify volume type
-		cnsVolumeType := queryResult.Volumes[0].VolumeType
-		if cnsVolumeType != common.BlockVolumeType {
-			return logger.LogNewErrorCodef(log, codes.InvalidArgument,
-				"GetMetadataAllocated is only supported for block volumes, got volume type: %s",
-				cnsVolumeType)
-		}
-
-		blockBacking, ok := queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
-		if !ok {
+		pvName, ok := commonco.ContainerOrchestratorUtility.GetPVNameFromCSIVolumeID(volumeID)
+		if !ok || pvc.Spec.VolumeName != pvName || pvc.Status.Phase != v1.ClaimBound {
 			return logger.LogNewErrorCodef(log, codes.Internal,
-				"volume %s does not have block backing details", volumeID)
+				"PVC %s/%s is not bound to volume %s", pvcNamespace, pvcName, volumeID)
 		}
-		volumeCapacityBytes := blockBacking.CapacityInMb * common.MbInBytes
+		capacity := pvc.Status.Capacity[v1.ResourceStorage]
+		volumeCapacityBytes := capacity.Value()
+		if volumeCapacityBytes <= 0 {
+			return logger.LogNewErrorCodef(log, codes.Internal,
+				"PVC %s/%s has no valid storage capacity for volume %s", pvcNamespace, pvcName, volumeID)
+		}
 
-		// GetMetadataAllocated is a server-streaming RPC. The CSI spec requires
-		// the plugin to stream ALL allocated blocks from startingOffset until the
-		// data is exhausted, sending each batch (bounded by maxResults) as a
-		// separate server.Send() message.
-		//
-		// The disk-area query returns nextOffset < volumeCapacityBytes when more disk remains.
-		// We loop and re-query from nextOffset until
-		// nextOffset == volumeCapacityBytes (all blocks delivered).
 		currentOffset := uint64(startingOffset)
 		totalBlocks := 0
 		useLegacyQuery := false
@@ -178,14 +157,15 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 					"failed to query allocated blocks: %v", err)
 			}
 
-			for i := 0; i < len(allocatedAreas); i += int(maxResults) {
-				end := i + int(maxResults)
-				if end > len(allocatedAreas) {
-					end = len(allocatedAreas)
-				}
-				batch := allocatedAreas[i:end]
+			if nextOffset < currentOffset || nextOffset > uint64(volumeCapacityBytes) ||
+				(nextOffset == currentOffset && (nextOffset != uint64(volumeCapacityBytes) || len(allocatedAreas) != 0)) {
+				return logger.LogNewErrorCodef(log, codes.Internal,
+					"allocated block query returned invalid next offset %d for offset %d and volume capacity %d",
+					nextOffset, currentOffset, volumeCapacityBytes)
+			}
 
-				// Convert to CSI response format
+			for i := 0; i < len(allocatedAreas); i += int(maxResults) {
+				batch := allocatedAreas[i:min(i+int(maxResults), len(allocatedAreas))]
 				blockMetadata := make([]*csi.BlockMetadata, 0, len(batch))
 				for _, area := range batch {
 					blockMetadata = append(blockMetadata, &csi.BlockMetadata{
@@ -193,10 +173,9 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 						SizeBytes:  int64(area.Length),
 					})
 				}
-
 				resp := &csi.GetMetadataAllocatedResponse{
 					BlockMetadata:       blockMetadata,
-					VolumeCapacityBytes: int64(volumeCapacityBytes),
+					VolumeCapacityBytes: volumeCapacityBytes,
 					BlockMetadataType:   csi.BlockMetadataType_VARIABLE_LENGTH,
 				}
 				if err := server.Send(resp); err != nil {
@@ -206,9 +185,7 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 			}
 
 			totalBlocks += len(allocatedAreas)
-
 			if nextOffset == uint64(volumeCapacityBytes) {
-				// All blocks from startingOffset have been streamed.
 				break
 			}
 			currentOffset = nextOffset
@@ -218,7 +195,7 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 		if totalBlocks == 0 {
 			resp := &csi.GetMetadataAllocatedResponse{
 				BlockMetadata:       nil,
-				VolumeCapacityBytes: int64(volumeCapacityBytes),
+				VolumeCapacityBytes: volumeCapacityBytes,
 				BlockMetadataType:   csi.BlockMetadataType_VARIABLE_LENGTH,
 			}
 			if err := server.Send(resp); err != nil {
