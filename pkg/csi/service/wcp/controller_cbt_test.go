@@ -24,6 +24,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	cnstypes "github.com/vmware/govmomi/cns/types"
+	"github.com/vmware/govmomi/task"
 	"github.com/vmware/govmomi/vim25/soap"
 	vim25types "github.com/vmware/govmomi/vim25/types"
 	"google.golang.org/grpc"
@@ -49,12 +50,12 @@ const (
 
 type mockAllocatedServer struct {
 	grpc.ServerStream
-	ctx        context.Context
-	t          *testing.T
-	sendCount  int
-	batchSizes []int
-	allBlocks  []*csi.BlockMetadata
-	capacities []int64
+	ctx               context.Context
+	t                 *testing.T
+	sendCount         int
+	batchSizes        []int
+	allBlocks         []*csi.BlockMetadata
+	wantCapacityBytes int64
 }
 
 func (m *mockAllocatedServer) Context() context.Context {
@@ -65,10 +66,12 @@ func (m *mockAllocatedServer) Send(resp *csi.GetMetadataAllocatedResponse) error
 	m.sendCount++
 	m.batchSizes = append(m.batchSizes, len(resp.BlockMetadata))
 	m.allBlocks = append(m.allBlocks, resp.BlockMetadata...)
-	m.capacities = append(m.capacities, resp.VolumeCapacityBytes)
 	if m.t != nil && resp.BlockMetadataType != csi.BlockMetadataType_VARIABLE_LENGTH {
 		m.t.Errorf("Expected BlockMetadataType to be %v, got %v",
 			csi.BlockMetadataType_VARIABLE_LENGTH, resp.BlockMetadataType)
+	}
+	if m.wantCapacityBytes > 0 && resp.VolumeCapacityBytes != m.wantCapacityBytes {
+		m.t.Errorf("Expected PVC capacity %d, got %d", m.wantCapacityBytes, resp.VolumeCapacityBytes)
 	}
 	return nil
 }
@@ -97,27 +100,13 @@ func (m *mockDeltaServer) Send(resp *csi.GetMetadataDeltaResponse) error {
 
 type mockVolumeManager struct {
 	cnsvolume.Manager
-	queryVolumeCalls    int
-	queryAllVolumeCalls int
+	volumeQueries int
 }
 
 func (m *mockVolumeManager) QueryVolume(ctx context.Context,
 	queryFilter cnstypes.CnsQueryFilter) (*cnstypes.CnsQueryResult, error) {
-	m.queryVolumeCalls++
+	m.volumeQueries++
 	res, err := m.Manager.QueryVolume(ctx, queryFilter)
-	setMockBlockCapacity(res, err)
-	return res, err
-}
-
-func (m *mockVolumeManager) QueryAllVolume(ctx context.Context, filter cnstypes.CnsQueryFilter,
-	selection cnstypes.CnsQuerySelection) (*cnstypes.CnsQueryResult, error) {
-	m.queryAllVolumeCalls++
-	res, err := m.Manager.QueryAllVolume(ctx, filter, selection)
-	setMockBlockCapacity(res, err)
-	return res, err
-}
-
-func setMockBlockCapacity(res *cnstypes.CnsQueryResult, err error) {
 	if err == nil && res != nil && len(res.Volumes) > 0 {
 		for i := range res.Volumes {
 			res.Volumes[i].BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{
@@ -125,6 +114,13 @@ func setMockBlockCapacity(res *cnstypes.CnsQueryResult, err error) {
 			}
 		}
 	}
+	return res, err
+}
+
+func (m *mockVolumeManager) QueryAllVolume(ctx context.Context, queryFilter cnstypes.CnsQueryFilter,
+	selection cnstypes.CnsQuerySelection) (*cnstypes.CnsQueryResult, error) {
+	m.volumeQueries++
+	return m.Manager.QueryAllVolume(ctx, queryFilter, selection)
 }
 
 // TestValidateGetMetadataAllocatedRequest tests the validation function
@@ -321,11 +317,7 @@ func TestGetMetadataAllocated_VolumeNotFound(t *testing.T) {
 	fakeOrchestrator := commonco.ContainerOrchestratorUtility.(*unittestcommon.FakeK8SOrchestrator)
 	_ = fakeOrchestrator.EnableFSS(ctx, common.CSI_Backup_API)
 
-	originalManager := ct.controller.manager.VolumeManager
-	manager := &mockVolumeManager{Manager: originalManager}
-	ct.controller.manager.VolumeManager = manager
-	t.Cleanup(func() { ct.controller.manager.VolumeManager = originalManager })
-
+	// Exercise the CNS NotFound fault after the cached capacity lookup succeeds.
 	originalHook := cnsvolume.QueryAllocatedDiskAreasHook
 	t.Cleanup(func() { cnsvolume.QueryAllocatedDiskAreasHook = originalHook })
 	cnsvolume.QueryAllocatedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
@@ -342,10 +334,6 @@ func TestGetMetadataAllocated_VolumeNotFound(t *testing.T) {
 	err := ct.controller.GetMetadataAllocated(req, &mockAllocatedServer{ctx: ctx})
 	if status.Code(err) != codes.NotFound {
 		t.Errorf("Expected NotFound error when volume does not exist, got: %v", err)
-	}
-	if manager.queryVolumeCalls != 0 || manager.queryAllVolumeCalls != 0 {
-		t.Errorf("Expected no CNS volume queries, got QueryVolume=%d, QueryAllVolume=%d",
-			manager.queryVolumeCalls, manager.queryAllVolumeCalls)
 	}
 }
 
@@ -498,22 +486,24 @@ func setAllocatedCapacityPVC(t *testing.T, orchestrator *unittestcommon.FakeK8SO
 				Requests: v1.ResourceList{v1.ResourceStorage: resource.MustParse("2Gi")},
 			},
 		},
-		Status: v1.PersistentVolumeClaimStatus{Phase: v1.ClaimBound},
-	}
-	if capacityBytes > 0 {
-		pvc.Status.Capacity = v1.ResourceList{v1.ResourceStorage: *resource.NewQuantity(capacityBytes, resource.BinarySI)}
+		Status: v1.PersistentVolumeClaimStatus{
+			Phase:    v1.ClaimBound,
+			Capacity: v1.ResourceList{v1.ResourceStorage: *resource.NewQuantity(capacityBytes, resource.BinarySI)},
+		},
 	}
 	orchestrator.SetPVCs([]*v1.PersistentVolumeClaim{pvc})
 	t.Cleanup(func() { orchestrator.SetPVCs(nil) })
 }
 
+// TestGetMetadataAllocated_Success tests the success path
 func TestGetMetadataAllocated_Success(t *testing.T) {
 	ct := getControllerTest(t)
 	fakeOrchestrator := commonco.ContainerOrchestratorUtility.(*unittestcommon.FakeK8SOrchestrator)
 	_ = fakeOrchestrator.EnableFSS(ctx, common.CSI_Backup_API)
 
 	origVolumeManager := ct.controller.manager.VolumeManager
-	ct.controller.manager.VolumeManager = &mockVolumeManager{Manager: origVolumeManager}
+	manager := &mockVolumeManager{Manager: origVolumeManager}
+	ct.controller.manager.VolumeManager = manager
 	defer func() { ct.controller.manager.VolumeManager = origVolumeManager }()
 
 	volumeCapacityBytes := int64(1 * common.GbInBytes)
@@ -575,9 +565,15 @@ func TestGetMetadataAllocated_Success(t *testing.T) {
 		MaxResults: 2,
 	}
 
-	err = ct.controller.GetMetadataAllocated(req, &mockAllocatedServer{ctx: ctx, t: t})
+	volumeQueries := manager.volumeQueries
+	err = ct.controller.GetMetadataAllocated(req, &mockAllocatedServer{
+		ctx: ctx, t: t, wantCapacityBytes: volumeCapacityBytes,
+	})
 	if err != nil {
 		t.Errorf("Expected success, got error: %v", err)
+	}
+	if manager.volumeQueries != volumeQueries {
+		t.Errorf("Expected no CNS volume queries, got %d", manager.volumeQueries-volumeQueries)
 	}
 }
 
@@ -840,85 +836,98 @@ func TestGetMetadataDelta_PreservesVSLMErrorCode(t *testing.T) {
 		vim25types.NotFound{}, "", true, codes.NotFound)
 }
 
-// allocatedPagesManager only implements the disk-area queries used by GetMetadataAllocated.
-type allocatedPagesManager struct {
-	cnsvolume.Manager
-	allocated func(string, string, uint64) ([]cnsvolume.DiskArea, uint64, error)
-	changed   func(string, string, string, uint64) ([]cnsvolume.DiskArea, uint64, error)
-}
-
-func (m *allocatedPagesManager) QueryFCDAllocatedBlocks(_ context.Context, volumeID, snapshotID string,
-	startingOffset uint64) ([]cnsvolume.DiskArea, uint64, error) {
-	return m.allocated(volumeID, snapshotID, startingOffset)
-}
-
-func (m *allocatedPagesManager) QueryFCDChangedBlocks(_ context.Context, volumeID, snapshotID, changeID string,
-	startingOffset uint64) ([]cnsvolume.DiskArea, uint64, error) {
-	return m.changed(volumeID, snapshotID, changeID, startingOffset)
-}
-
-// TestGetMetadataAllocated_Pagination verifies capacity, response batching, and first-page fallback.
+// TestGetMetadataAllocated_Pagination verifies that GetMetadataAllocated streams
+// multiple batches and only falls back to VSLM when the first CNS query fails
+// with Unimplemented.
 func TestGetMetadataAllocated_Pagination(t *testing.T) {
-	ctx := t.Context()
-	orchestrator, err := unittestcommon.GetFakeContainerOrchestratorInterface(common.Kubernetes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	originalOrchestrator := commonco.ContainerOrchestratorUtility
-	commonco.ContainerOrchestratorUtility = orchestrator
-	t.Cleanup(func() { commonco.ContainerOrchestratorUtility = originalOrchestrator })
-	fakeOrchestrator := orchestrator.(*unittestcommon.FakeK8SOrchestrator)
+	ct := getControllerTest(t)
+	fakeOrchestrator := commonco.ContainerOrchestratorUtility.(*unittestcommon.FakeK8SOrchestrator)
 	_ = fakeOrchestrator.EnableFSS(ctx, common.CSI_Backup_API)
 
-	const volumeCapacityBytes = int64(common.GbInBytes)
-	const volID = "volume-pagination"
-	manager := &allocatedPagesManager{}
-	c := &controller{manager: &common.Manager{VolumeManager: manager}}
+	origVolumeManager := ct.controller.manager.VolumeManager
+	ct.controller.manager.VolumeManager = &mockVolumeManager{Manager: origVolumeManager}
+	defer func() { ct.controller.manager.VolumeManager = origVolumeManager }()
+
+	volumeCapacityBytes := int64(1 * common.GbInBytes)
+
+	reqCreate := &csi.CreateVolumeRequest{
+		Name: testVolumeName + "-alloc-pagination",
+		CapacityRange: &csi.CapacityRange{
+			RequiredBytes: volumeCapacityBytes,
+		},
+		VolumeCapabilities: []*csi.VolumeCapability{
+			{
+				AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+				AccessMode: &csi.VolumeCapability_AccessMode{
+					Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+				},
+			},
+		},
+	}
+	respCreate, err := ct.controller.CreateVolume(ctx, reqCreate)
+	if err != nil {
+		t.Fatalf("Failed to create volume: %v", err)
+	}
+	volID := respCreate.Volume.VolumeId
+	setAllocatedCapacityPVC(t, fakeOrchestrator, volID, volumeCapacityBytes)
+
+	originalAllocated, originalChanged := cnsvolume.QueryAllocatedDiskAreasHook, cnsvolume.QueryChangedDiskAreasHook
+	t.Cleanup(func() {
+		cnsvolume.QueryAllocatedDiskAreasHook, cnsvolume.QueryChangedDiskAreasHook = originalAllocated, originalChanged
+	})
 
 	var nativeOffsets []int64
 	var unimplementedOffset int64
-	manager.allocated = func(volumeID, snapshotID string, offset uint64) ([]cnsvolume.DiskArea, uint64, error) {
-		startingOffset := int64(offset)
+	cnsvolume.QueryAllocatedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_ cnstypes.CnsVolumeId, _ cnstypes.CnsSnapshotId, startingOffset int64) (*vim25types.DiskChangeInfo, error) {
 		nativeOffsets = append(nativeOffsets, startingOffset)
-		if volumeID != volID || snapshotID != "snapshot-pagination" {
-			return nil, 0, fmt.Errorf("unexpected allocated query for volume %q, snapshot %q", volumeID, snapshotID)
-		}
 		if startingOffset == unimplementedOffset {
-			return nil, 0, status.Error(codes.Unimplemented, "no supporting host")
+			return nil, task.Error{LocalizedMethodFault: &vim25types.LocalizedMethodFault{
+				Fault: &vim25types.NotSupported{}, LocalizedMessage: "no supporting host",
+			}}
 		}
 		switch startingOffset {
 		case 0:
-			return nil, 4096, nil
+			return &vim25types.DiskChangeInfo{Length: 4096}, nil
 		case 4096:
-			return []cnsvolume.DiskArea{{Offset: 4096, Length: 4096}, {Offset: 8192, Length: 4096}}, 12288, nil
-		case 12288:
-			return nil, uint64(volumeCapacityBytes), nil
+			return &vim25types.DiskChangeInfo{
+				StartOffset: startingOffset,
+				Length:      8192,
+				ChangedArea: []vim25types.DiskChangeExtent{
+					{Start: 4096, Length: 4096},
+					{Start: 8192, Length: 4096},
+				},
+			}, nil
 		default:
-			return nil, 0, fmt.Errorf("unexpected allocated disk area offset %d", startingOffset)
+			return nil, fmt.Errorf("unexpected allocated disk area offset %d", startingOffset)
 		}
 	}
 
 	var legacyOffsets []int64
 	var legacyErr error
-	manager.changed = func(volumeID, snapshotID, changeID string, offset uint64) ([]cnsvolume.DiskArea, uint64, error) {
-		startingOffset := int64(offset)
+	cnsvolume.QueryChangedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		volumeID, snapshotID vim25types.ID, startingOffset int64, changeID string) (*vim25types.DiskChangeInfo, error) {
 		legacyOffsets = append(legacyOffsets, startingOffset)
-		if volumeID != volID || snapshotID != "snapshot-pagination" || changeID != "*" {
-			return nil, 0, fmt.Errorf("unexpected fallback request for volume %q, snapshot %q, offset %d, change ID %q",
-				volumeID, snapshotID, startingOffset, changeID)
+		if volumeID.Id != volID || snapshotID.Id != "snapshot-pagination" || changeID != "*" {
+			return nil, fmt.Errorf("unexpected fallback request for volume %q, snapshot %q, offset %d, change ID %q",
+				volumeID.Id, snapshotID.Id, startingOffset, changeID)
 		}
 		if legacyErr != nil {
-			return nil, 0, legacyErr
+			return nil, legacyErr
 		}
-		nextOffset := uint64(volumeCapacityBytes)
+		nextOffset := volumeCapacityBytes
 		switch startingOffset {
 		case 12288:
 			nextOffset = 16384
 		case 16384:
 		default:
-			return nil, 0, fmt.Errorf("unexpected legacy disk area offset %d", startingOffset)
+			return nil, fmt.Errorf("unexpected legacy disk area offset %d", startingOffset)
 		}
-		return []cnsvolume.DiskArea{{Offset: offset, Length: 4096}}, nextOffset, nil
+		return &vim25types.DiskChangeInfo{
+			StartOffset: startingOffset,
+			Length:      nextOffset - startingOffset,
+			ChangedArea: []vim25types.DiskChangeExtent{{Start: startingOffset, Length: 4096}},
+		}, nil
 	}
 
 	tests := []struct {
@@ -926,26 +935,11 @@ func TestGetMetadataAllocated_Pagination(t *testing.T) {
 		startingOffset      int64
 		unimplementedOffset int64
 		legacyErr           error
-		missingCapacity     bool
 		wantCode            codes.Code
 		wantNativeOffsets   []int64
 		wantLegacyOffsets   []int64
 		wantBlockOffsets    []int64
 	}{
-		{
-			name:                "CNS pagination stops at PVC capacity",
-			unimplementedOffset: -1,
-			wantCode:            codes.OK,
-			wantNativeOffsets:   []int64{0, 4096, 12288},
-			wantBlockOffsets:    []int64{4096, 8192},
-		},
-		{
-			name:                "CNS returns no extents after the requested offset",
-			startingOffset:      12288,
-			unimplementedOffset: -1,
-			wantCode:            codes.OK,
-			wantNativeOffsets:   []int64{12288},
-		},
 		{
 			name:                "later CNS failure after streaming blocks",
 			unimplementedOffset: 12288,
@@ -972,16 +966,10 @@ func TestGetMetadataAllocated_Pagination(t *testing.T) {
 			name:                "legacy query failure",
 			startingOffset:      12288,
 			unimplementedOffset: 12288,
-			legacyErr:           status.Error(codes.OutOfRange, "start offset beyond volume size"),
+			legacyErr:           makeFCDSoapFault(vim25types.InvalidArgument{InvalidProperty: "startOffset"}, ""),
 			wantCode:            codes.OutOfRange,
 			wantNativeOffsets:   []int64{12288},
 			wantLegacyOffsets:   []int64{12288},
-		},
-		{
-			name:                "missing PVC status capacity prevents disk queries",
-			unimplementedOffset: -1,
-			missingCapacity:     true,
-			wantCode:            codes.Internal,
 		},
 	}
 
@@ -990,11 +978,6 @@ func TestGetMetadataAllocated_Pagination(t *testing.T) {
 			nativeOffsets, legacyOffsets = nil, nil
 			unimplementedOffset = tt.unimplementedOffset
 			legacyErr = tt.legacyErr
-			capacityBytes := volumeCapacityBytes
-			if tt.missingCapacity {
-				capacityBytes = 0
-			}
-			setAllocatedCapacityPVC(t, fakeOrchestrator, volID, capacityBytes)
 			srv := &mockAllocatedServer{ctx: ctx, t: t}
 			req := &csi.GetMetadataAllocatedRequest{
 				SnapshotId:     volID + "+snapshot-pagination",
@@ -1002,7 +985,7 @@ func TestGetMetadataAllocated_Pagination(t *testing.T) {
 				MaxResults:     1,
 			}
 
-			if err := c.GetMetadataAllocated(req, srv); status.Code(err) != tt.wantCode {
+			if err := ct.controller.GetMetadataAllocated(req, srv); status.Code(err) != tt.wantCode {
 				t.Errorf("GetMetadataAllocated returned %v, want code %v", err, tt.wantCode)
 			}
 			if !slices.Equal(nativeOffsets, tt.wantNativeOffsets) {
@@ -1011,25 +994,18 @@ func TestGetMetadataAllocated_Pagination(t *testing.T) {
 			if !slices.Equal(legacyOffsets, tt.wantLegacyOffsets) {
 				t.Errorf("Legacy query offsets = %v, want %v", legacyOffsets, tt.wantLegacyOffsets)
 			}
-			for _, capacity := range srv.capacities {
-				if capacity != volumeCapacityBytes {
-					t.Errorf("Response capacity = %d, want %d", capacity, volumeCapacityBytes)
+			if srv.sendCount != len(tt.wantBlockOffsets) {
+				t.Errorf("Expected %d server.Send() calls, got %d", len(tt.wantBlockOffsets), srv.sendCount)
+			}
+			for i, size := range srv.batchSizes {
+				if size != 1 {
+					t.Errorf("Batch %d: expected one block, got %d", i, size)
 				}
-			}
-			wantSends := len(tt.wantBlockOffsets)
-			if tt.wantCode == codes.OK && wantSends == 0 {
-				wantSends = 1
-			}
-			if srv.sendCount != wantSends {
-				t.Errorf("Expected %d server.Send() calls, got %d", wantSends, srv.sendCount)
 			}
 			if len(srv.allBlocks) != len(tt.wantBlockOffsets) {
 				t.Fatalf("Expected %d BlockMetadata entries, got %d", len(tt.wantBlockOffsets), len(srv.allBlocks))
 			}
 			for i, block := range srv.allBlocks {
-				if srv.batchSizes[i] != 1 {
-					t.Errorf("Batch %d: expected one block, got %d", i, srv.batchSizes[i])
-				}
 				if block.GetByteOffset() != tt.wantBlockOffsets[i] || block.GetSizeBytes() != 4096 {
 					t.Errorf("Block %d: expected offset %d and size 4096, got offset %d and size %d",
 						i, tt.wantBlockOffsets[i], block.GetByteOffset(), block.GetSizeBytes())

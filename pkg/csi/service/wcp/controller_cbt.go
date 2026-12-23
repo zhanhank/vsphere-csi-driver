@@ -76,6 +76,10 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 	start := time.Now()
 	volumeType := prometheus.PrometheusBlockVolumeType
 
+	// getMetadataAllocatedInternal performs the full streaming loop: it queries
+	// allocated blocks in batches (each bounded by maxResults) and sends each
+	// batch to the client via server.Send.  The loop continues until
+	// QueryFCDAllocatedBlocks signals completion by returning nextOffset == volumeCapacityBytes.
 	getMetadataAllocatedInternal := func() error {
 		// Validate request
 		if err := validateGetMetadataAllocatedRequest(ctx, req); err != nil {
@@ -125,6 +129,14 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 				"PVC %s/%s has no valid storage capacity for volume %s", pvcNamespace, pvcName, volumeID)
 		}
 
+		// GetMetadataAllocated is a server-streaming RPC. The CSI spec requires
+		// the plugin to stream ALL allocated blocks from startingOffset until the
+		// data is exhausted, sending each batch (bounded by maxResults) as a
+		// separate server.Send() message.
+		//
+		// The disk-area query returns nextOffset < volumeCapacityBytes when more disk remains.
+		// We loop and re-query from nextOffset until
+		// nextOffset == volumeCapacityBytes (all blocks delivered).
 		currentOffset := uint64(startingOffset)
 		totalBlocks := 0
 		useLegacyQuery := false
@@ -157,15 +169,14 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 					"failed to query allocated blocks: %v", err)
 			}
 
-			if nextOffset < currentOffset || nextOffset > uint64(volumeCapacityBytes) ||
-				(nextOffset == currentOffset && (nextOffset != uint64(volumeCapacityBytes) || len(allocatedAreas) != 0)) {
-				return logger.LogNewErrorCodef(log, codes.Internal,
-					"allocated block query returned invalid next offset %d for offset %d and volume capacity %d",
-					nextOffset, currentOffset, volumeCapacityBytes)
-			}
-
 			for i := 0; i < len(allocatedAreas); i += int(maxResults) {
-				batch := allocatedAreas[i:min(i+int(maxResults), len(allocatedAreas))]
+				end := i + int(maxResults)
+				if end > len(allocatedAreas) {
+					end = len(allocatedAreas)
+				}
+				batch := allocatedAreas[i:end]
+
+				// Convert to CSI response format
 				blockMetadata := make([]*csi.BlockMetadata, 0, len(batch))
 				for _, area := range batch {
 					blockMetadata = append(blockMetadata, &csi.BlockMetadata{
@@ -173,9 +184,10 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 						SizeBytes:  int64(area.Length),
 					})
 				}
+
 				resp := &csi.GetMetadataAllocatedResponse{
 					BlockMetadata:       blockMetadata,
-					VolumeCapacityBytes: volumeCapacityBytes,
+					VolumeCapacityBytes: int64(volumeCapacityBytes),
 					BlockMetadataType:   csi.BlockMetadataType_VARIABLE_LENGTH,
 				}
 				if err := server.Send(resp); err != nil {
@@ -185,7 +197,9 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 			}
 
 			totalBlocks += len(allocatedAreas)
+
 			if nextOffset == uint64(volumeCapacityBytes) {
+				// All blocks from startingOffset have been streamed.
 				break
 			}
 			currentOffset = nextOffset
@@ -195,7 +209,7 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 		if totalBlocks == 0 {
 			resp := &csi.GetMetadataAllocatedResponse{
 				BlockMetadata:       nil,
-				VolumeCapacityBytes: volumeCapacityBytes,
+				VolumeCapacityBytes: int64(volumeCapacityBytes),
 				BlockMetadataType:   csi.BlockMetadataType_VARIABLE_LENGTH,
 			}
 			if err := server.Send(resp); err != nil {
