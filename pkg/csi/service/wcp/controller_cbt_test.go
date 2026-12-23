@@ -78,10 +78,11 @@ func (m *mockAllocatedServer) Send(resp *csi.GetMetadataAllocatedResponse) error
 
 type mockDeltaServer struct {
 	grpc.ServerStream
-	ctx       context.Context
-	t         *testing.T
-	sendCount int
-	allBlocks []*csi.BlockMetadata
+	ctx               context.Context
+	t                 *testing.T
+	sendCount         int
+	allBlocks         []*csi.BlockMetadata
+	wantCapacityBytes int64
 }
 
 func (m *mockDeltaServer) Context() context.Context {
@@ -95,6 +96,9 @@ func (m *mockDeltaServer) Send(resp *csi.GetMetadataDeltaResponse) error {
 		m.t.Errorf("Expected BlockMetadataType to be %v, got %v",
 			csi.BlockMetadataType_VARIABLE_LENGTH, resp.BlockMetadataType)
 	}
+	if m.wantCapacityBytes > 0 && resp.VolumeCapacityBytes != m.wantCapacityBytes {
+		m.t.Errorf("Expected PVC capacity %d, got %d", m.wantCapacityBytes, resp.VolumeCapacityBytes)
+	}
 	return nil
 }
 
@@ -106,15 +110,7 @@ type mockVolumeManager struct {
 func (m *mockVolumeManager) QueryVolume(ctx context.Context,
 	queryFilter cnstypes.CnsQueryFilter) (*cnstypes.CnsQueryResult, error) {
 	m.volumeQueries++
-	res, err := m.Manager.QueryVolume(ctx, queryFilter)
-	if err == nil && res != nil && len(res.Volumes) > 0 {
-		for i := range res.Volumes {
-			res.Volumes[i].BackingObjectDetails = &cnstypes.CnsBlockBackingDetails{
-				CnsBackingObjectDetails: cnstypes.CnsBackingObjectDetails{CapacityInMb: 1024},
-			}
-		}
-	}
-	return res, err
+	return m.Manager.QueryVolume(ctx, queryFilter)
 }
 
 func (m *mockVolumeManager) QueryAllVolume(ctx context.Context, queryFilter cnstypes.CnsQueryFilter,
@@ -326,7 +322,7 @@ func TestGetMetadataAllocated_VolumeNotFound(t *testing.T) {
 	}
 
 	const volumeID = "nonexistent-volume"
-	setAllocatedCapacityPVC(t, fakeOrchestrator, volumeID, common.GbInBytes)
+	setSnapshotCapacityPVC(t, fakeOrchestrator, volumeID, common.GbInBytes)
 	req := &csi.GetMetadataAllocatedRequest{
 		SnapshotId: volumeID + "+snapshot-456",
 	}
@@ -345,9 +341,18 @@ func TestGetMetadataDelta_VolumeNotFound(t *testing.T) {
 	fakeOrchestrator := commonco.ContainerOrchestratorUtility.(*unittestcommon.FakeK8SOrchestrator)
 	_ = fakeOrchestrator.EnableFSS(ctx, common.CSI_Backup_API)
 
+	originalHook := cnsvolume.QueryChangedDiskAreasHook
+	t.Cleanup(func() { cnsvolume.QueryChangedDiskAreasHook = originalHook })
+	cnsvolume.QueryChangedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
+		_, _ vim25types.ID, _ int64, _ string) (*vim25types.DiskChangeInfo, error) {
+		return nil, makeFCDSoapFault(vim25types.NotFound{}, "")
+	}
+
+	const volumeID = "nonexistent-volume"
+	setSnapshotCapacityPVC(t, fakeOrchestrator, volumeID, common.GbInBytes)
 	req := &csi.GetMetadataDeltaRequest{
 		BaseSnapshotId:   testValidChangeID,
-		TargetSnapshotId: "nonexistent-volume+snapshot-456",
+		TargetSnapshotId: volumeID + "+snapshot-456",
 	}
 
 	err := ct.controller.GetMetadataDelta(req, &mockDeltaServer{ctx: ctx})
@@ -467,7 +472,7 @@ func TestErrorCodes(t *testing.T) {
 	}
 }
 
-func setAllocatedCapacityPVC(t *testing.T, orchestrator *unittestcommon.FakeK8SOrchestrator,
+func setSnapshotCapacityPVC(t *testing.T, orchestrator *unittestcommon.FakeK8SOrchestrator,
 	volumeID string, capacityBytes int64) {
 	t.Helper()
 	name, namespace, ok := orchestrator.GetPVCNameFromCSIVolumeID(volumeID)
@@ -530,7 +535,7 @@ func TestGetMetadataAllocated_Success(t *testing.T) {
 		t.Fatalf("Failed to create volume: %v", err)
 	}
 	volID := respCreate.Volume.VolumeId
-	setAllocatedCapacityPVC(t, fakeOrchestrator, volID, volumeCapacityBytes)
+	setSnapshotCapacityPVC(t, fakeOrchestrator, volID, volumeCapacityBytes)
 
 	origHook := cnsvolume.QueryAllocatedDiskAreasHook
 	defer func() { cnsvolume.QueryAllocatedDiskAreasHook = origHook }()
@@ -584,7 +589,8 @@ func TestGetMetadataDelta_Success(t *testing.T) {
 	_ = fakeOrchestrator.EnableFSS(ctx, common.CSI_Backup_API)
 
 	origVolumeManager := ct.controller.manager.VolumeManager
-	ct.controller.manager.VolumeManager = &mockVolumeManager{Manager: origVolumeManager}
+	manager := &mockVolumeManager{Manager: origVolumeManager}
+	ct.controller.manager.VolumeManager = manager
 	defer func() { ct.controller.manager.VolumeManager = origVolumeManager }()
 
 	volumeCapacityBytes := int64(1 * common.GbInBytes)
@@ -611,6 +617,7 @@ func TestGetMetadataDelta_Success(t *testing.T) {
 		t.Fatalf("Failed to create volume: %v", err)
 	}
 	volID := respCreate.Volume.VolumeId
+	setSnapshotCapacityPVC(t, fakeOrchestrator, volID, volumeCapacityBytes)
 
 	origHook := cnsvolume.QueryChangedDiskAreasHook
 	defer func() { cnsvolume.QueryChangedDiskAreasHook = origHook }()
@@ -648,9 +655,15 @@ func TestGetMetadataDelta_Success(t *testing.T) {
 		MaxResults:       1,
 	}
 
-	err = ct.controller.GetMetadataDelta(req, &mockDeltaServer{ctx: ctx, t: t})
+	volumeQueries := manager.volumeQueries
+	err = ct.controller.GetMetadataDelta(req, &mockDeltaServer{
+		ctx: ctx, t: t, wantCapacityBytes: volumeCapacityBytes,
+	})
 	if err != nil {
 		t.Errorf("Expected success, got error: %v", err)
+	}
+	if manager.volumeQueries != volumeQueries {
+		t.Errorf("Expected no CNS volume queries, got %d", manager.volumeQueries-volumeQueries)
 	}
 }
 
@@ -724,6 +737,7 @@ func runVSLMErrorPropagationCase(t *testing.T, name string, vimFault vim25types.
 			t.Fatalf("Failed to create volume: %v", err)
 		}
 		volID := respCreate.Volume.VolumeId
+		setSnapshotCapacityPVC(t, fakeOrchestrator, volID, common.GbInBytes)
 
 		fault := makeFCDSoapFault(vimFault, faultMsg)
 		if isDelta {
@@ -740,7 +754,6 @@ func runVSLMErrorPropagationCase(t *testing.T, name string, vimFault vim25types.
 			}
 			err = ct.controller.GetMetadataDelta(req, &mockDeltaServer{ctx: ctx})
 		} else {
-			setAllocatedCapacityPVC(t, fakeOrchestrator, volID, common.GbInBytes)
 			origHook := cnsvolume.QueryAllocatedDiskAreasHook
 			defer func() { cnsvolume.QueryAllocatedDiskAreasHook = origHook }()
 			cnsvolume.QueryAllocatedDiskAreasHook = func(_ context.Context, _ *cnsvsphere.VirtualCenter,
@@ -869,7 +882,7 @@ func TestGetMetadataAllocated_Pagination(t *testing.T) {
 		t.Fatalf("Failed to create volume: %v", err)
 	}
 	volID := respCreate.Volume.VolumeId
-	setAllocatedCapacityPVC(t, fakeOrchestrator, volID, volumeCapacityBytes)
+	setSnapshotCapacityPVC(t, fakeOrchestrator, volID, volumeCapacityBytes)
 
 	originalAllocated, originalChanged := cnsvolume.QueryAllocatedDiskAreasHook, cnsvolume.QueryChangedDiskAreasHook
 	t.Cleanup(func() {
@@ -1048,6 +1061,7 @@ func TestGetMetadataDelta_Pagination(t *testing.T) {
 		t.Fatalf("Failed to create volume: %v", err)
 	}
 	volID := respCreate.Volume.VolumeId
+	setSnapshotCapacityPVC(t, fakeOrchestrator, volID, volumeCapacityBytes)
 
 	origHook := cnsvolume.QueryChangedDiskAreasHook
 	defer func() { cnsvolume.QueryChangedDiskAreasHook = origHook }()

@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
-	cnstypes "github.com/vmware/govmomi/cns/types"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
@@ -50,6 +49,32 @@ func cbtQueryErrorToCSICode(err error) codes.Code {
 		return c
 	}
 	return codes.Internal
+}
+
+// getSnapshotVolumeCapacityBytes reads the source PVC's bound capacity from the cache.
+func getSnapshotVolumeCapacityBytes(ctx context.Context, volumeID string) (int64, error) {
+	log := logger.GetLogger(ctx)
+	pvcName, pvcNamespace, ok := commonco.ContainerOrchestratorUtility.GetPVCNameFromCSIVolumeID(volumeID)
+	if !ok {
+		return 0, logger.LogNewErrorCodef(log, codes.Internal, "no PVC mapping found for volume %s", volumeID)
+	}
+	pvc, err := commonco.ContainerOrchestratorUtility.GetPvcObjectByName(ctx, pvcName, pvcNamespace)
+	if err != nil {
+		return 0, logger.LogNewErrorCodef(log, codes.Internal,
+			"failed to get PVC %s/%s for volume %s: %v", pvcNamespace, pvcName, volumeID, err)
+	}
+	pvName, ok := commonco.ContainerOrchestratorUtility.GetPVNameFromCSIVolumeID(volumeID)
+	if !ok || pvc.Spec.VolumeName != pvName || pvc.Status.Phase != v1.ClaimBound {
+		return 0, logger.LogNewErrorCodef(log, codes.Internal,
+			"PVC %s/%s is not bound to volume %s", pvcNamespace, pvcName, volumeID)
+	}
+	capacity := pvc.Status.Capacity[v1.ResourceStorage]
+	volumeCapacityBytes := capacity.Value()
+	if volumeCapacityBytes <= 0 {
+		return 0, logger.LogNewErrorCodef(log, codes.Internal,
+			"PVC %s/%s has no valid storage capacity for volume %s", pvcNamespace, pvcName, volumeID)
+	}
+	return volumeCapacityBytes, nil
 }
 
 // GetMetadataAllocated returns the allocated blocks for a snapshot using CNS with a VSLM fallback.
@@ -107,26 +132,9 @@ func (c *controller) GetMetadataAllocated(req *csi.GetMetadataAllocatedRequest,
 		log.Infof("GetMetadataAllocated: querying allocated blocks for volume %s, snapshot %s, offset %d, max %d",
 			volumeID, cnsSnapshotID, startingOffset, maxResults)
 
-		// Resolve the snapshot's source PVC by name and read its bound capacity from the cache.
-		pvcName, pvcNamespace, ok := commonco.ContainerOrchestratorUtility.GetPVCNameFromCSIVolumeID(volumeID)
-		if !ok {
-			return logger.LogNewErrorCodef(log, codes.Internal, "no PVC mapping found for volume %s", volumeID)
-		}
-		pvc, err := commonco.ContainerOrchestratorUtility.GetPvcObjectByName(ctx, pvcName, pvcNamespace)
+		volumeCapacityBytes, err := getSnapshotVolumeCapacityBytes(ctx, volumeID)
 		if err != nil {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to get PVC %s/%s for volume %s: %v", pvcNamespace, pvcName, volumeID, err)
-		}
-		pvName, ok := commonco.ContainerOrchestratorUtility.GetPVNameFromCSIVolumeID(volumeID)
-		if !ok || pvc.Spec.VolumeName != pvName || pvc.Status.Phase != v1.ClaimBound {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"PVC %s/%s is not bound to volume %s", pvcNamespace, pvcName, volumeID)
-		}
-		capacity := pvc.Status.Capacity[v1.ResourceStorage]
-		volumeCapacityBytes := capacity.Value()
-		if volumeCapacityBytes <= 0 {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"PVC %s/%s has no valid storage capacity for volume %s", pvcNamespace, pvcName, volumeID)
+			return err
 		}
 
 		// GetMetadataAllocated is a server-streaming RPC. The CSI spec requires
@@ -304,37 +312,10 @@ func (c *controller) GetMetadataDelta(req *csi.GetMetadataDeltaRequest,
 			"target snapshot %s, base change-id %s, offset %d, max %d",
 			volumeID, targetCnsSnapshotID, baseChangeID, startingOffset, maxResults)
 
-		// Query volume details
-		volumeIds := []cnstypes.CnsVolumeId{{Id: volumeID}}
-		cnsQueryFilter := cnstypes.CnsQueryFilter{
-			VolumeIds: volumeIds,
-		}
-
-		queryResult, err := c.manager.VolumeManager.QueryVolume(ctx, cnsQueryFilter)
+		volumeCapacityBytes, err := getSnapshotVolumeCapacityBytes(ctx, volumeID)
 		if err != nil {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"failed to query volume %s: %v", volumeID, err)
+			return err
 		}
-
-		if len(queryResult.Volumes) == 0 {
-			return logger.LogNewErrorCodef(log, codes.NotFound,
-				"volume %s not found", volumeID)
-		}
-
-		// Verify volume type
-		cnsVolumeType := queryResult.Volumes[0].VolumeType
-		if cnsVolumeType != common.BlockVolumeType {
-			return logger.LogNewErrorCodef(log, codes.InvalidArgument,
-				"GetMetadataDelta is only supported for block volumes, got volume type: %s",
-				cnsVolumeType)
-		}
-
-		blockBacking, ok := queryResult.Volumes[0].BackingObjectDetails.(*cnstypes.CnsBlockBackingDetails)
-		if !ok {
-			return logger.LogNewErrorCodef(log, codes.Internal,
-				"volume %s does not have block backing details", volumeID)
-		}
-		volumeCapacityBytes := blockBacking.CapacityInMb * common.MbInBytes
 
 		// GetMetadataDelta is a server-streaming RPC. The CSI spec requires the
 		// plugin to stream ALL changed blocks from startingOffset until the data
